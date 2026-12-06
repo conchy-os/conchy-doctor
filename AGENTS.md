@@ -13,7 +13,7 @@ Guidance for AI coding agents and contributors working in `conchy-doctor`.
 - **One utility = one task**: `conchy-doctor` only **reads** and reports. It never changes system state, configuration or services — fixes belong to the component that owns them (`conchy-session`, `conchy-config`, `conchy-portal`, …).
 - **Target distributions**: **Void Linux (`glibc` / `runit` / `xbps`)** first, **Arch Linux** second. Never assume systemd; logind may be elogind.
 - **Git workflow**: single long-lived branch `main`; short-lived PR branches, deleted after merge. Do not run `git commit` or `git push` unless explicitly instructed.
-- **Roadmap workflow**: tasks live in `../conchy-os/roadmap.json` (`2.5.2`, later `2.4.1`, `2.4.2`, `8.1.2`). Claim a task there before starting, check `depends`, `decisions` and `done_when`.
+- **Roadmap workflow**: tasks live in `../conchy-os/roadmap.json` (`2.5.2`, later `2.4.1`, `2.4.2`, `8.1.2`). Claim a task there before starting, check `depends`, `decisions` and `done_when`, and follow [`../conchy-os/.agents/skills/conchy-dev/SKILL.md`](../conchy-os/.agents/skills/conchy-dev/SKILL.md).
 - **Mandatory Rust verification gate** (zero warnings):
   ```sh
   cargo fmt --all -- --check
