@@ -13,14 +13,43 @@ const COMPONENTS: &[(&str, &str)] = &[
     ("conchy-wm", "conchy-wm"),
     ("conchy-shell", "conchy-shell"),
     ("conchy-config", "conchy-config"),
-    ("xdg-desktop-portal-conchy", "conchy-portal"),
+    ("xdg-desktop-portal-conchy", "xdg-desktop-portal-conchy"),
     ("conchy-files", "conchy-files"),
     ("conchy-lock", "conchy-lock"),
     ("conchy-shot", "conchy-shot"),
+    ("conchy-greet", "conchy-greet"),
+    ("conchy-idle", "conchy-idle"),
     ("conchy-vpnx", "conchy-vpnx"),
     ("conchy-doctor", "conchy-doctor"),
 ];
 const CORE: &[&str] = &["conchy-session", "conchy-wm", "conchy-shell"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildInfo {
+    version: Option<String>,
+    commit: Option<String>,
+}
+
+fn read_build_info(ctx: &Ctx, package: &str) -> Option<BuildInfo> {
+    let raw =
+        std::fs::read_to_string(ctx.sys(&format!("usr/share/conchy/build-info/{package}"))).ok()?;
+    let mut version = None;
+    let mut commit = None;
+    for line in raw.lines() {
+        if let Some(v) = line.strip_prefix("version=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                version = Some(v.to_string());
+            }
+        } else if let Some(c) = line.strip_prefix("commit=") {
+            let c = c.trim();
+            if !c.is_empty() {
+                commit = Some(c.to_string());
+            }
+        }
+    }
+    (version.is_some() || commit.is_some()).then_some(BuildInfo { version, commit })
+}
 
 pub fn check(ctx: &Ctx) -> Check {
     let mut c = Check::new("components", "Components");
@@ -35,17 +64,27 @@ pub fn check(ctx: &Ctx) -> Check {
     for (program, package) in COMPONENTS {
         let running = procs.iter().any(|(_, n)| n == program);
         let state = if running { ", running" } else { "" };
+        let build_info = read_build_info(ctx, package);
         match ctx.which(program) {
             Some(path) => {
                 found += 1;
-                let source = if is_system_path(&path) {
-                    match packages.version(ctx, package) {
-                        Some(v) => format!("package {v}"),
+                let source = if is_system_path(ctx, &path) {
+                    let db_ver = packages.version(ctx, package);
+                    let ver =
+                        db_ver.or_else(|| build_info.as_ref().and_then(|b| b.version.clone()));
+                    let commit_suffix = build_info
+                        .as_ref()
+                        .and_then(|b| b.commit.as_deref())
+                        .map(|c| format!(" ({})", &c[..c.len().min(7)]))
+                        .unwrap_or_default();
+                    match ver {
+                        Some(v) => format!("package {v}{commit_suffix}"),
+                        None if !commit_suffix.is_empty() => format!("package{commit_suffix}"),
                         None => "not from a known package".into(),
                     }
                 } else {
                     local += 1;
-                    format!("local build {}", path.display())
+                    format!("local conchy-dev build {}", path.display())
                 };
                 c.detail(format!("{program}: {source}{state}"));
             }
@@ -75,8 +114,11 @@ pub fn check(ctx: &Ctx) -> Check {
     c
 }
 
-fn is_system_path(path: &Path) -> bool {
-    path.starts_with("/usr/") || path.starts_with("/bin/") || path.starts_with("/sbin/")
+fn is_system_path(ctx: &Ctx, path: &Path) -> bool {
+    path.starts_with(ctx.sys("usr"))
+        || path.starts_with("/usr/")
+        || path.starts_with("/bin/")
+        || path.starts_with("/sbin/")
 }
 
 /// The package manager to ask.
@@ -149,8 +191,36 @@ mod tests {
         assert!(
             c.details
                 .iter()
-                .any(|d| d.starts_with("conchy-shell: local build"))
+                .any(|d| d.starts_with("conchy-shell: local conchy-dev build"))
         );
         assert!(c.hint.unwrap().contains("conchy-session, conchy-wm"));
+    }
+
+    #[test]
+    fn packaged_components_show_build_info_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("usr/bin");
+        let bi = dir.path().join("usr/share/conchy/build-info");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&bi).unwrap();
+        let shell = bin.join("conchy-shell");
+        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            bi.join("conchy-shell"),
+            "pkgname=conchy-shell\nversion=20261207_1\ncommit=abcdef1234567890\n",
+        )
+        .unwrap();
+
+        let ctx = Ctx::fake(dir.path(), &[("PATH", bin.to_str().unwrap())]);
+        let c = check(&ctx);
+        assert!(
+            c.details
+                .iter()
+                .any(|d| d == "conchy-shell: package 20261207_1 (abcdef1)"),
+            "{:?}",
+            c.details
+        );
     }
 }

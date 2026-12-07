@@ -10,16 +10,24 @@ pub fn check(ctx: &Ctx) -> Check {
     let Some(dir) = ctx.conchy_config() else {
         return c.with(Status::Skip, "HOME is not set");
     };
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("kdl"))
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
+    let mut files = Vec::new();
+    for layer_dir in [
+        ctx.sys("usr/share/conchy/defaults"),
+        ctx.sys("etc/conchy"),
+        dir.clone(),
+    ] {
+        let mut layer_files: Vec<_> = std::fs::read_dir(&layer_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("kdl"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        layer_files.sort();
+        files.extend(layer_files);
+    }
     evaluate(&dir, &files)
 }
 
@@ -33,14 +41,21 @@ fn evaluate(dir: &Path, files: &[std::path::PathBuf]) -> Check {
     }
     let mut broken = 0;
     for path in files {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let label_name = if path.starts_with(dir) {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            path.display().to_string()
+        };
         match std::fs::read_to_string(path) {
             Ok(text) => match text.parse::<kdl::KdlDocument>() {
-                Ok(_) => c.detail(format!("{name}: ok")),
+                Ok(_) => c.detail(format!("{label_name}: ok")),
                 Err(err) => {
                     broken += 1;
                     let (line, col) = line_col(&text, err.span.offset());
-                    let mut msg = format!("{name}:{line}:{col}: {}", err.kind);
+                    let mut msg = format!("{label_name}:{line}:{col}: {}", err.kind);
                     if let Some(label) = err.label {
                         msg.push_str(&format!(" ({label})"));
                     }
@@ -52,7 +67,7 @@ fn evaluate(dir: &Path, files: &[std::path::PathBuf]) -> Check {
             },
             Err(err) => {
                 broken += 1;
-                c.detail(format!("{name}: cannot read: {err}"));
+                c.detail(format!("{label_name}: cannot read: {err}"));
             }
         }
     }
