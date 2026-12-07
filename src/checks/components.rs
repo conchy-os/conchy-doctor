@@ -65,7 +65,7 @@ pub fn check(ctx: &Ctx) -> Check {
         let running = procs.iter().any(|(_, n)| n == program);
         let state = if running { ", running" } else { "" };
         let build_info = read_build_info(ctx, package);
-        match ctx.which(program) {
+        match ctx.which_or_libexec(program) {
             Some(path) => {
                 found += 1;
                 let source = if is_system_path(ctx, &path) {
@@ -219,6 +219,34 @@ mod tests {
             c.details
                 .iter()
                 .any(|d| d == "conchy-shell: package 20261207_1 (abcdef1)"),
+            "{:?}",
+            c.details
+        );
+    }
+
+    #[test]
+    fn libexec_portal_binary_is_discovered_with_build_info() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let libexec = dir.path().join("usr/libexec");
+        let bi = dir.path().join("usr/share/conchy/build-info");
+        std::fs::create_dir_all(&libexec).unwrap();
+        std::fs::create_dir_all(&bi).unwrap();
+        let portal = libexec.join("xdg-desktop-portal-conchy");
+        std::fs::write(&portal, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&portal, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            bi.join("xdg-desktop-portal-conchy"),
+            "pkgname=xdg-desktop-portal-conchy\nversion=20261207_1\ncommit=9fd881b0f71f\n",
+        )
+        .unwrap();
+
+        let ctx = Ctx::fake(dir.path(), &[("PATH", "")]);
+        let c = check(&ctx);
+        assert!(
+            c.details
+                .iter()
+                .any(|d| d == "xdg-desktop-portal-conchy: package 20261207_1 (9fd881b)"),
             "{:?}",
             c.details
         );

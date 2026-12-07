@@ -137,6 +137,17 @@ impl Ctx {
             .find(|p| is_executable(p))
     }
 
+    /// A program in `PATH` or standard system helper directories (`libexec` / `lib`).
+    pub fn which_or_libexec(&self, program: &str) -> Option<PathBuf> {
+        if let Some(found) = self.which(program) {
+            return Some(found);
+        }
+        ["usr/libexec", "usr/lib", "usr/local/libexec"]
+            .into_iter()
+            .map(|dir| self.sys(dir).join(program))
+            .find(|p| is_executable(p))
+    }
+
     pub fn session_bus(&self) -> Option<&Connection> {
         self.session_bus
             .get_or_init(|| {
