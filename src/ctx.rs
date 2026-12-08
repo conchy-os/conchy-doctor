@@ -40,6 +40,12 @@ impl Ctx {
         }
     }
 
+    /// Overrides the virtual root directory (used by `--root` diagnostic flags).
+    pub fn with_root(mut self, root: PathBuf) -> Self {
+        self.root = root;
+        self
+    }
+
     /// A fake system under `root` with the given environment and no buses.
     #[cfg(test)]
     pub fn fake(root: &Path, env: &[(&str, &str)]) -> Self {

@@ -6,12 +6,14 @@ mod checks;
 mod ctx;
 mod redact;
 mod report;
+mod sleep;
+mod sleep_wizard;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 use crate::ctx::Ctx;
 use crate::report::{Report, Status, System};
@@ -25,6 +27,9 @@ use crate::report::{Report, Status, System};
                   Nothing is changed. Exit status 1 means at least one problem was found."
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
     /// Print the report as JSON (for scripts and assistants).
     #[arg(long)]
     json: bool,
@@ -39,9 +44,110 @@ struct Cli {
     no_color: bool,
 }
 
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect hardware sleep states, wakeup sources, S0ix/S3 residency, and hibernation readiness.
+    Sleep {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        no_color: bool,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(long)]
+        dmesg_file: Option<PathBuf>,
+    },
+    /// Generate (and optionally apply) sleep and wakeup fixes via conchy-system.
+    SleepWizard {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        test_residency: bool,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(long)]
+        dmesg_file: Option<PathBuf>,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let ctx = Ctx::from_env();
+
+    match cli.command {
+        Some(Commands::Sleep {
+            json,
+            no_color,
+            root,
+            dmesg_file,
+        }) => {
+            let scoped = ctx.with_root(root);
+            let dmesg_ovr = dmesg_file.and_then(|p| std::fs::read_to_string(p).ok());
+            let rep = sleep::inspect_sleep(&scoped, dmesg_ovr.as_deref());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                let color = !no_color
+                    && std::io::stdout().is_terminal()
+                    && std::env::var_os("NO_COLOR").is_none();
+                print!("{}", rep.to_text(color));
+            }
+            return if rep.status == Status::Fail {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+        Some(Commands::SleepWizard {
+            json,
+            apply,
+            test_residency,
+            root,
+            dmesg_file,
+        }) => {
+            let scoped = ctx.with_root(root.clone());
+            let dmesg_ovr = dmesg_file.and_then(|p| std::fs::read_to_string(p).ok());
+            let mut plan = sleep_wizard::build_sleep_wizard_plan(
+                &scoped,
+                &root,
+                dmesg_ovr.as_deref(),
+                test_residency,
+            );
+            if apply && let Err(e) = sleep_wizard::apply_wizard_plan(&mut plan, &root) {
+                eprintln!("conchy-doctor sleep-wizard: {e}");
+                return ExitCode::from(1);
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                print!("{}", plan.report.to_text(false));
+                println!(
+                    "\nGenerated system config ({}):\n{}",
+                    plan.kdl_path.display(),
+                    plan.kdl_content
+                );
+                println!(
+                    "Device profile draft ({}):\n{}",
+                    plan.device_profile_path.display(),
+                    plan.device_profile_kdl
+                );
+                if !apply {
+                    println!("Pass `--apply` to write files and invoke `conchy-system apply`.");
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        None => {}
+    }
+
     let report = Report {
         generated: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
         system: system_info(&ctx),

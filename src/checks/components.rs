@@ -1,8 +1,11 @@
 //! Conchy's own programs: installed from a package or a local build, which
 //! package version, and whether they run.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+
+use serde::Deserialize;
 
 use crate::ctx::{Ctx, user_processes};
 use crate::report::{Check, Status};
@@ -21,8 +24,40 @@ const COMPONENTS: &[(&str, &str)] = &[
     ("conchy-idle", "conchy-idle"),
     ("conchy-vpnx", "conchy-vpnx"),
     ("conchy-doctor", "conchy-doctor"),
+    ("conchy-system", "conchy-system"),
+    ("conchy-update", "conchy-pkg"),
+    ("conchy-snap-boot", "conchy-snap-boot"),
+    ("conchy-dev", "conchy-dev"),
+    ("conchy-install", "conchy-install"),
 ];
 const CORE: &[&str] = &["conchy-session", "conchy-wm", "conchy-shell"];
+
+#[derive(Debug, Deserialize)]
+struct DevOverridesFile {
+    #[serde(default)]
+    overrides: BTreeMap<String, DevOverrideEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DevOverrideEntry {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    git_commit: String,
+    #[serde(default)]
+    dirty: bool,
+    #[serde(default)]
+    source_dir: String,
+}
+
+fn read_dev_overrides(ctx: &Ctx) -> BTreeMap<String, DevOverrideEntry> {
+    let Ok(raw) = std::fs::read_to_string(ctx.sys("var/lib/conchy-dev/overrides.json")) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<DevOverridesFile>(&raw)
+        .map(|f| f.overrides)
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BuildInfo {
@@ -55,6 +90,7 @@ pub fn check(ctx: &Ctx) -> Check {
     let mut c = Check::new("components", "Components");
     let procs = user_processes(ctx);
     let packages = PackageDb::detect(ctx);
+    let dev_overrides = read_dev_overrides(ctx);
     let conchy = ctx
         .var("XDG_CURRENT_DESKTOP")
         .is_some_and(|d| d.split(':').any(|d| d.eq_ignore_ascii_case("conchy")));
@@ -65,10 +101,18 @@ pub fn check(ctx: &Ctx) -> Check {
         let running = procs.iter().any(|(_, n)| n == program);
         let state = if running { ", running" } else { "" };
         let build_info = read_build_info(ctx, package);
+        let dev_ov = dev_overrides.get(*package);
         match ctx.which_or_libexec(program) {
             Some(path) => {
                 found += 1;
-                let source = if is_system_path(ctx, &path) {
+                let source = if let Some(ov) = dev_ov {
+                    local += 1;
+                    let dirty_mark = if ov.dirty { "*" } else { "" };
+                    format!(
+                        "conchy-dev override {} (commit {}{}, {})",
+                        ov.version, ov.git_commit, dirty_mark, ov.source_dir
+                    )
+                } else if is_system_path(ctx, &path) {
                     let db_ver = packages.version(ctx, package);
                     let ver =
                         db_ver.or_else(|| build_info.as_ref().and_then(|b| b.version.clone()));
@@ -89,10 +133,18 @@ pub fn check(ctx: &Ctx) -> Check {
                 c.detail(format!("{program}: {source}{state}"));
             }
             None => {
-                if CORE.contains(program) {
-                    missing_core.push(*program);
+                if let Some(ov) = dev_ov {
+                    local += 1;
+                    c.detail(format!(
+                        "{program}: conchy-dev override {} recorded ({})",
+                        ov.version, ov.source_dir
+                    ));
+                } else {
+                    if CORE.contains(program) {
+                        missing_core.push(*program);
+                    }
+                    c.detail(format!("{program}: not installed{state}"));
                 }
-                c.detail(format!("{program}: not installed{state}"));
             }
         }
     }
@@ -249,6 +301,34 @@ mod tests {
                 .any(|d| d == "xdg-desktop-portal-conchy: package 20261207_1 (9fd881b)"),
             "{:?}",
             c.details
+        );
+    }
+
+    #[test]
+    fn conchy_dev_overrides_are_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("usr/bin");
+        let ov_dir = dir.path().join("var/lib/conchy-dev");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&ov_dir).unwrap();
+        let shell = bin.join("conchy-shell");
+        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            ov_dir.join("overrides.json"),
+            r#"{"overrides":{"conchy-shell":{"version":"20261208.1.999_1","git_commit":"abc1234","dirty":true,"source_dir":"/home/u/src/conchy/conchy-shell"}}}"#,
+        )
+        .unwrap();
+
+        let ctx = Ctx::fake(dir.path(), &[("PATH", bin.to_str().unwrap())]);
+        let c = check(&ctx);
+        assert_eq!(c.status, Status::Info);
+        assert!(c.summary.contains("1 from a local build"));
+        assert!(
+            c.details
+                .iter()
+                .any(|d| d.contains("conchy-dev override 20261208.1.999_1 (commit abc1234*"))
         );
     }
 }

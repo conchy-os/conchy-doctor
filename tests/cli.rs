@@ -173,3 +173,53 @@ fn the_bundle_has_logs_and_config_but_no_secrets() {
     );
     assert_eq!(mode & 0o777, 0o600);
 }
+
+#[test]
+fn sleep_and_sleep_wizard_subcommands_run_on_fake_sysfs() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    std::fs::create_dir_all(r.join("sys/power/suspend_stats")).unwrap();
+    std::fs::create_dir_all(r.join("proc/acpi")).unwrap();
+    std::fs::write(r.join("sys/power/mem_sleep"), "[s2idle] deep\n").unwrap();
+    std::fs::write(r.join("sys/power/state"), "freeze mem disk\n").unwrap();
+    std::fs::write(
+        r.join("proc/acpi/wakeup"),
+        "Device\tS-state\tStatus\tSysfs node\nXHC\tS3\t*enabled\tpci:0000:00:14.0\n",
+    )
+    .unwrap();
+    let dmesg = r.join("dmesg.log");
+    std::fs::write(&dmesg, "ACPI: PM: (supports S0 S3 S4 S5)\n").unwrap();
+
+    let out = doctor(
+        r,
+        &[
+            "sleep",
+            "--json",
+            "--root",
+            r.to_str().unwrap(),
+            "--dmesg-file",
+            dmesg.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["status"], "warn");
+    assert_eq!(json["mem_sleep"]["active"], "s2idle");
+
+    let wiz = doctor(
+        r,
+        &[
+            "sleep-wizard",
+            "--apply",
+            "--json",
+            "--root",
+            r.to_str().unwrap(),
+            "--dmesg-file",
+            dmesg.to_str().unwrap(),
+        ],
+    );
+    assert!(wiz.status.success());
+    let wjson: serde_json::Value = serde_json::from_slice(&wiz.stdout).unwrap();
+    assert_eq!(wjson["applied"], true);
+    assert!(r.join("etc/conchy/system.d/90-sleep.kdl").exists());
+}
