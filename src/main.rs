@@ -4,6 +4,8 @@
 mod bundle;
 mod checks;
 mod ctx;
+mod device_profile;
+mod facts;
 mod redact;
 mod report;
 mod sleep;
@@ -42,6 +44,19 @@ struct Cli {
     /// No colors in the text report.
     #[arg(long)]
     no_color: bool,
+
+    /// Write a Markdown hardware knowledge base to
+    /// `~/.local/share/conchy/knowledge/device.md` (respects `XDG_DATA_HOME`).
+    #[arg(long)]
+    facts: bool,
+
+    /// Override output file path for `--facts`.
+    #[arg(long, value_name = "FILE")]
+    facts_out: Option<PathBuf>,
+
+    /// Override system root directory (default `/`), useful for testing or chroot inspection.
+    #[arg(long, value_name = "DIR")]
+    root: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -70,11 +85,21 @@ enum Commands {
         #[arg(long)]
         dmesg_file: Option<PathBuf>,
     },
+    /// Generate a read-only KDL device profile draft from local DMI, sleep, input, and battery sysfs data.
+    DeviceProfile {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let ctx = Ctx::from_env();
+    let mut ctx = Ctx::from_env();
+    if let Some(root) = cli.root {
+        ctx = ctx.with_root(root);
+    }
 
     match cli.command {
         Some(Commands::Sleep {
@@ -145,6 +170,18 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        Some(Commands::DeviceProfile { json, root }) => {
+            let draft = device_profile::generate_draft(&root);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&draft).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                print!("{}", draft.kdl);
+            }
+            return ExitCode::SUCCESS;
+        }
         None => {}
     }
 
@@ -153,6 +190,37 @@ fn main() -> ExitCode {
         system: system_info(&ctx),
         checks: checks::run_all(&ctx),
     };
+
+    if cli.facts {
+        let out_path = match cli.facts_out {
+            Some(path) => path,
+            None => match facts::default_output_path(&ctx) {
+                Ok(path) => path,
+                Err(err) => {
+                    eprintln!("conchy-doctor: {err:#}");
+                    return ExitCode::from(2);
+                }
+            },
+        };
+        let device_facts = facts::collect(&ctx, &report);
+        if let Err(err) = facts::write_markdown(&out_path, &device_facts) {
+            eprintln!("conchy-doctor: cannot write device facts: {err:#}");
+            return ExitCode::from(2);
+        }
+        if cli.json {
+            let payload = serde_json::json!({
+                "path": out_path,
+                "facts": device_facts,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            println!("Facts: {}", out_path.display());
+        }
+        return ExitCode::SUCCESS;
+    }
 
     if cli.json {
         println!("{}", report.to_json());

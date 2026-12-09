@@ -238,7 +238,7 @@ fn vulkan_devices() -> Result<Vec<Device>, String> {
 }
 
 /// `/sys/class/drm/card*` and the driver bound to each.
-fn drm_cards(ctx: &Ctx) -> Vec<Card> {
+pub(crate) fn drm_cards(ctx: &Ctx) -> Vec<Card> {
     let Ok(entries) = std::fs::read_dir(ctx.sys("/sys/class/drm")) else {
         return Vec::new();
     };

@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod components;
 pub mod config;
+pub mod gaming;
 pub mod gpu;
 pub mod logs;
 pub mod polkit;
@@ -26,5 +27,6 @@ pub fn run_all(ctx: &Ctx) -> Vec<Check> {
         config::check(ctx),
         logs::check(ctx),
         components::check(ctx),
+        gaming::check(ctx),
     ]
 }

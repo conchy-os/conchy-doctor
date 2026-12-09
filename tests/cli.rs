@@ -87,7 +87,8 @@ fn json_lists_every_check_and_the_exit_status_tells_a_problem() {
             "polkit",
             "config",
             "logs",
-            "components"
+            "components",
+            "gaming"
         ]
     );
     let config = json["checks"]
@@ -222,4 +223,150 @@ fn sleep_and_sleep_wizard_subcommands_run_on_fake_sysfs() {
     let wjson: serde_json::Value = serde_json::from_slice(&wiz.stdout).unwrap();
     assert_eq!(wjson["applied"], true);
     assert!(r.join("etc/conchy/system.d/90-sleep.kdl").exists());
+}
+
+#[test]
+fn device_profile_subcommand_exports_macbook_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    std::fs::create_dir_all(r.join("sys/class/dmi/id")).unwrap();
+    std::fs::create_dir_all(r.join("sys/power")).unwrap();
+    std::fs::create_dir_all(r.join("proc/bus/input")).unwrap();
+    std::fs::create_dir_all(r.join("sys/class/power_supply/BAT0")).unwrap();
+    std::fs::write(r.join("sys/class/dmi/id/sys_vendor"), "Apple Inc.\n").unwrap();
+    std::fs::write(r.join("sys/class/dmi/id/product_name"), "MacBookPro16,1\n").unwrap();
+    std::fs::write(r.join("sys/power/mem_sleep"), "s2idle [deep]\n").unwrap();
+    std::fs::write(
+        r.join("proc/bus/input/devices"),
+        "N: Name=\"Apple SPI Trackpad bcm5974\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r.join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
+        "80\n",
+    )
+    .unwrap();
+
+    let out = doctor(
+        r,
+        &["device-profile", "--json", "--root", r.to_str().unwrap()],
+    );
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        json["suggested_path"],
+        "device-profiles/apple/macbookpro16-1.kdl"
+    );
+    assert_eq!(json["charge_limit_supported"], true);
+    assert_eq!(json["charge_end_threshold"], 80);
+    assert!(json["kdl"].as_str().unwrap().contains("bcm5974"));
+}
+
+#[test]
+fn facts_flag_writes_device_knowledge_respecting_xdg_data_home_and_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let xdg_data = dir.path().join("xdg-data");
+    let root = dir.path().join("sysroot");
+    std::fs::create_dir_all(&home).unwrap();
+    fake_home(&home);
+
+    // Populate fake sysroot: DMI, DRM, touchpad, sleep, device profile
+    std::fs::create_dir_all(root.join("sys/class/dmi/id")).unwrap();
+    std::fs::write(root.join("sys/class/dmi/id/sys_vendor"), "Apple Inc.\n").unwrap();
+    std::fs::write(
+        root.join("sys/class/dmi/id/product_name"),
+        "MacBookPro16,1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("sys/class/dmi/id/product_family"),
+        "MacBook Pro\n",
+    )
+    .unwrap();
+
+    let pci = root.join("sys/devices/pci/0000:01:00.0");
+    let drv = root.join("sys/bus/pci/drivers/amdgpu");
+    std::fs::create_dir_all(&pci).unwrap();
+    std::fs::create_dir_all(&drv).unwrap();
+    std::fs::create_dir_all(root.join("sys/class/drm/card0")).unwrap();
+    std::os::unix::fs::symlink(&pci, root.join("sys/class/drm/card0/device")).unwrap();
+    std::os::unix::fs::symlink(&drv, pci.join("driver")).unwrap();
+
+    std::fs::create_dir_all(root.join("proc/bus/input")).unwrap();
+    std::fs::write(
+        root.join("proc/bus/input/devices"),
+        "N: Name=\"Apple SPI Trackpad bcm5974\"\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(root.join("sys/power")).unwrap();
+    std::fs::write(root.join("sys/power/mem_sleep"), "s2idle [deep]\n").unwrap();
+    std::fs::write(root.join("sys/power/state"), "freeze mem disk\n").unwrap();
+
+    let prof_dir = root.join("usr/share/conchy/device-profiles/apple");
+    std::fs::create_dir_all(&prof_dir).unwrap();
+    std::fs::write(
+        prof_dir.join("macbookpro.kdl"),
+        "device-match vendor=\"Apple Inc.\" product=\"MacBookPro\"\nkernel-param \"mem_sleep_default\" value=\"deep\"\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_conchy-doctor"))
+        .args(["--facts", "--root", root.to_str().unwrap()])
+        .env_clear()
+        .env("CONCHY_DOCTOR_OFFLINE", "1")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("USER", "alicedoe")
+        .env("PATH", "/nonexistent")
+        .env("XDG_CURRENT_DESKTOP", "conchy")
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .current_dir(&home)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let expected_path = xdg_data.join("conchy/knowledge/device.md");
+    assert!(expected_path.is_file(), "device.md was not created");
+    let md = std::fs::read_to_string(&expected_path).unwrap();
+    assert!(md.contains("# Conchy OS Device Knowledge Base"));
+    assert!(md.contains("Apple Inc."));
+    assert!(md.contains("MacBookPro16,1"));
+    assert!(md.contains("MacBook Pro"));
+    assert!(md.contains("kernel driver `amdgpu`"));
+    assert!(md.contains("bcm5974"));
+    assert!(md.contains("Active `mem_sleep`: deep"));
+    assert!(md.contains("/usr/share/conchy/device-profiles/apple/macbookpro.kdl"));
+    assert!(md.contains("## Active Warnings & Failures"));
+    // wm.kdl in fake_home is invalid, so config check is active fail.
+    assert!(md.contains("`config` — `fail`"));
+
+    // Also test --facts-out override with --json.
+    let custom_out = dir.path().join("custom/facts.md");
+    let out2 = Command::new(env!("CARGO_BIN_EXE_conchy-doctor"))
+        .args([
+            "--facts",
+            "--json",
+            "--root",
+            root.to_str().unwrap(),
+            "--facts-out",
+            custom_out.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("CONCHY_DOCTOR_OFFLINE", "1")
+        .env("HOME", &home)
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(custom_out.is_file());
+    let json: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(json["path"], custom_out.to_str().unwrap());
+    assert_eq!(json["facts"]["dmi"]["sys_vendor"], "Apple Inc.");
 }
